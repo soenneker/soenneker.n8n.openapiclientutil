@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Concurrent;
 using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
@@ -17,26 +18,28 @@ namespace Soenneker.N8n.OpenApiClientUtil;
 /// <inheritdoc cref="IN8nOpenApiClientUtil" />
 public sealed class N8nOpenApiClientUtil : IN8nOpenApiClientUtil
 {
-    private volatile Tuple<string, string>? _lastBaseUrl;
+    private static readonly AnonymousAuthenticationProvider _authenticationProvider = new();
+    private volatile Tuple<string, string>? _primaryEndpoint;
+    private ConcurrentDictionary<string, string>? _otherEndpoints;
     private readonly SingletonKeyDictionary<(string ApiKey, string BaseUrl), N8nOpenApiClient> _clients;
-    private readonly IN8nOpenApiHttpClient _httpClientUtil;
     private readonly IConfiguration _configuration;
     private readonly string? _baseUrl;
 
     public N8nOpenApiClientUtil(IN8nOpenApiHttpClient httpClientUtil, IConfiguration configuration)
     {
-        _httpClientUtil = httpClientUtil;
         _configuration = configuration;
         _baseUrl = configuration["N8n:ClientBaseUrl"];
-        _clients = new SingletonKeyDictionary<(string ApiKey, string BaseUrl), N8nOpenApiClient>(CreateClient);
+        _clients = new SingletonKeyDictionary<(string ApiKey, string BaseUrl), N8nOpenApiClient>();
+        _clients.SetInitialization(httpClientUtil, CreateClient);
     }
 
-    private async ValueTask<N8nOpenApiClient> CreateClient((string ApiKey, string BaseUrl) connectionKey, CancellationToken token)
+    private static async ValueTask<N8nOpenApiClient> CreateClient(IN8nOpenApiHttpClient httpClientUtil,
+        (string ApiKey, string BaseUrl) connectionKey, CancellationToken token)
     {
         (string apiKey, string baseUrl) = connectionKey;
-        HttpClient httpClient = await _httpClientUtil.Get(apiKey, baseUrl, token).NoSync();
+        HttpClient httpClient = await httpClientUtil.Get(apiKey, baseUrl, token).NoSync();
         var requestAdapter = new HttpClientRequestAdapter(
-            new AnonymousAuthenticationProvider(), httpClient: httpClient)
+            _authenticationProvider, httpClient: httpClient)
         {
             BaseUrl = baseUrl
         };
@@ -63,14 +66,39 @@ public sealed class N8nOpenApiClientUtil : IN8nOpenApiClientUtil
             throw new ArgumentException("A credential cannot contain a null character.", nameof(apiKey));
 
         // Cache only URI normalization. Different credentials for the same endpoint share this work.
-        Tuple<string, string>? url = _lastBaseUrl;
-        if (url == null || url.Item1 != baseUrl)
+        Tuple<string, string>? endpoint = _primaryEndpoint;
+        string normalized = endpoint?.Item1 == baseUrl ? endpoint.Item2 : NormalizeEndpoint(baseUrl, endpoint);
+        return _clients.Get((apiKey, normalized), cancellationToken);
+    }
+
+    private static string Canonicalize(string baseUrl) => new Uri(baseUrl, UriKind.Absolute).AbsoluteUri.TrimEnd('/');
+
+    private string NormalizeEndpoint(string baseUrl, Tuple<string, string>? previous)
+    {
+        // Keep single-endpoint providers free of extra cache storage.
+        if (previous is null)
         {
-            string normalized = new Uri(baseUrl, UriKind.Absolute).AbsoluteUri.TrimEnd('/');
-            _lastBaseUrl = url = Tuple.Create(baseUrl, normalized);
+            string normalized = Canonicalize(baseUrl);
+            _primaryEndpoint = Tuple.Create(baseUrl, normalized);
+            return normalized;
         }
 
-        return _clients.Get((apiKey, url.Item2), cancellationToken);
+        ConcurrentDictionary<string, string> cache = LazyInitializer.EnsureInitialized(ref _otherEndpoints,
+            static () => new ConcurrentDictionary<string, string>(2, 7, StringComparer.Ordinal));
+        if (cache.TryGetValue(baseUrl, out string? value))
+            return value;
+
+        value = Canonicalize(baseUrl);
+        // Bound alternate spellings without taking a lock on cache hits.
+        lock (cache)
+        {
+            if (cache.Count < 64)
+                cache.TryAdd(baseUrl, value);
+            else
+                _primaryEndpoint = Tuple.Create(baseUrl, value);
+        }
+
+        return value;
     }
 
     private string GetConfiguredBaseUrl()
@@ -80,13 +108,15 @@ public sealed class N8nOpenApiClientUtil : IN8nOpenApiClientUtil
 
     public void Dispose()
     {
-        _lastBaseUrl = null;
+        _primaryEndpoint = null;
+        _otherEndpoints = null;
         _clients.Dispose();
     }
 
     public ValueTask DisposeAsync()
     {
-        _lastBaseUrl = null;
+        _primaryEndpoint = null;
+        _otherEndpoints = null;
         return _clients.DisposeAsync();
     }
 }
